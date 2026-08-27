@@ -1,0 +1,7 @@
+node_modules/
+.env
+us-visa-bot/.env
+us-visa-bot/src/.env
+data/
+workers/
+.DS_Store

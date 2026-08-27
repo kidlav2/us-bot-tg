@@ -1,0 +1,14 @@
+{
+  "name": "usbot-panel",
+  "version": "1.0.0",
+  "description": "Private Telegram control panel for us-visa-bot",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js",
+    "check": "node worker.mjs --once"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "telegraf": "^4.16.3"
+  }
+}
