@@ -3,7 +3,17 @@ import { Bot } from './us-visa-bot/src/lib/bot.js';
 
 const require = createRequire(import.meta.url);
 const store = require('./lib/store.js');
-const { todayISO, emptyToNull, filterWindow, formatHumanDate } = require('./lib/dates.js');
+const {
+  todayISO,
+  emptyToNull,
+  filterWindow,
+  formatHumanDate,
+  resolveWorkSchedule,
+  isWithinWorkHours,
+  msUntilNextWorkOpen,
+  workHoursLabel,
+  facilityInfo,
+} = require('./lib/dates.js');
 const { classifyError, attemptsLabel, errorStopMessage } = require('./lib/messages.js');
 
 const ONCE = process.argv.includes('--once');
@@ -253,7 +263,14 @@ async function runLoop() {
   let sessionHeaders = null;
   let checksCount = store.getStatus(config.personId).checksCount || 0;
   let firstCheck = true;
+  let sleepingNotified = false;
   const windowText = `${formatHumanDate(config.minDate)} — ${formatHumanDate(config.maxDate)}`;
+  const workSchedule = resolveWorkSchedule({
+    ...config,
+    FACILITY_ID: config.facilityId,
+  });
+  const facility = facilityInfo(config.facilityId);
+  const placeText = facility ? facility.name : `facility ${config.facilityId}`;
 
   store.setStatus(config.personId, {
     running: true,
@@ -268,15 +285,42 @@ async function runLoop() {
 
   await notify(
     [
-      `Начал следить за датами.`,
+      `Начал следить за датами (${placeText}).`,
       `Ищу слоты с ${windowText}.`,
-      'Проверяю каждые 2 минуты.',
+      `Окно проверок: ${workHoursLabel(workSchedule)}.`,
+      'В это время проверяю каждые 2 минуты; ночью и в выходные сплю.',
       attemptsLabel(remainingAttempts, maxAttempts),
     ].filter(Boolean).join('\n')
   );
 
   while (true) {
     try {
+      if (!isWithinWorkHours(workSchedule)) {
+        const waitMs = msUntilNextWorkOpen(workSchedule);
+        const wakeAt = new Date(Date.now() + waitMs).toISOString();
+        store.setStatus(config.personId, {
+          running: true,
+          pid: process.pid,
+          lastResult: `вне часов работы консульства — сплю до ~${new Date(wakeAt).toLocaleString('ru-RU', { timeZone: workSchedule.timeZone })} (${workSchedule.timeZone})`,
+          lastCheckAt: new Date().toISOString(),
+        });
+        if (!sleepingNotified) {
+          await notify(
+            [
+              `Сейчас вне рабочего окна (${workHoursLabel(workSchedule)}).`,
+              'Ночью/в выходные не дергаю сайт — продолжу сам, когда окно откроется.',
+            ].join('\n')
+          );
+          sleepingNotified = true;
+        }
+        // Drop session so morning login is fresh.
+        sessionHeaders = null;
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+        continue;
+      }
+
+      sleepingNotified = false;
+
       if (!sessionHeaders) {
         sessionHeaders = await bot.initialize();
         const account = await syncAccount(bot, config, sessionHeaders);
