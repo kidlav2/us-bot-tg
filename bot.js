@@ -142,7 +142,7 @@ const FIELDS = [
   { key: 'PASSWORD', prompt: 'Пароль от этой почты:', required: true },
   { key: 'COUNTRY_CODE', prompt: 'Код страны. Для Канады это ca:', required: true },
   { key: 'SCHEDULE_ID', prompt: 'Номер записи — цифры из ссылки на анкету:', required: true },
-  { key: 'FACILITY_ID', prompt: 'Номер консульства:', required: true },
+  { key: 'FACILITY_ID', prompt: 'Номер консульства (Vancouver = 95, Toronto = 94):', required: true },
   {
     key: 'CURRENT_DATE',
     prompt: 'Какая дата сейчас стоит? Можно пропустить (напиши «-») — сам посмотрю на сайте:',
