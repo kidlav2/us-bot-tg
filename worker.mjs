@@ -296,12 +296,12 @@ async function runLoop() {
   while (true) {
     try {
       if (!isWithinWorkHours(workSchedule)) {
-        const waitMs = msUntilNextWorkOpen(workSchedule);
-        const wakeAt = new Date(Date.now() + waitMs).toISOString();
+        const waitMs = Math.min(msUntilNextWorkOpen(workSchedule), 30 * 60 * 1000);
+        const wakeAt = new Date(Date.now() + waitMs);
         store.setStatus(config.personId, {
           running: true,
           pid: process.pid,
-          lastResult: `вне часов работы консульства — сплю до ~${new Date(wakeAt).toLocaleString('ru-RU', { timeZone: workSchedule.timeZone })} (${workSchedule.timeZone})`,
+          lastResult: `вне часов работы консульства — сплю до ~${wakeAt.toLocaleString('ru-RU', { timeZone: workSchedule.timeZone })} (${workSchedule.timeZone})`,
           lastCheckAt: new Date().toISOString(),
         });
         if (!sleepingNotified) {
@@ -433,15 +433,16 @@ async function runLoop() {
 }
 
 process.on('SIGTERM', () => {
+  // Do not clear running=true — parent bot may be restarting and will resume.
   if (PERSON_ID) {
-    store.setStatus(PERSON_ID, { running: false, pid: null, stoppedAt: new Date().toISOString() });
+    store.setStatus(PERSON_ID, { pid: null });
   }
   process.exit(0);
 });
 
 process.on('SIGINT', () => {
   if (PERSON_ID) {
-    store.setStatus(PERSON_ID, { running: false, pid: null, stoppedAt: new Date().toISOString() });
+    store.setStatus(PERSON_ID, { pid: null });
   }
   process.exit(0);
 });

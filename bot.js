@@ -29,6 +29,7 @@ store.seedConfigFromVisaEnv();
 
 const bot = new Telegraf(BOT_TOKEN);
 const workers = new Map();
+let shuttingDown = false;
 
 const BTN = {
   people: '👥 Люди',
@@ -276,7 +277,7 @@ function startWorker(personId) {
     workers.delete(personId);
     const status = store.getStatus(personId);
     // User (or us) already marked stopped — just clear pid.
-    if (!status?.running) {
+    if (!status?.running || shuttingDown) {
       store.setStatus(personId, {
         pid: null,
         stoppedAt: status?.stoppedAt || new Date().toISOString(),
@@ -284,11 +285,19 @@ function startWorker(personId) {
       });
       return;
     }
-    // Still desired running (crash or bot restart) — keep running=true for resume.
+    // Still desired running (crash or bot restart) — keep running=true and revive.
     store.setStatus(personId, {
       pid: null,
-      lastResult: status.lastResult || 'процесс слежения остановился',
+      lastResult: status.lastResult || 'процесс слежения остановился, перезапускаю',
     });
+    setTimeout(() => {
+      if (shuttingDown) return;
+      const st = store.getStatus(personId);
+      if (st?.running && store.getConfig(personId) && !isWorkerAlive(personId)) {
+        console.log(`Auto-restarting worker for ${personId}`);
+        startWorker(personId);
+      }
+    }, 2000);
   });
 
   workers.set(personId, child);
@@ -322,6 +331,7 @@ function stopWorker(personId) {
 }
 
 function stopAllWorkers() {
+  shuttingDown = true;
   // Bot is shutting down / restarting — keep running=true so resume restores monitoring.
   for (const person of store.listPeople()) {
     const status = store.getStatus(person.id);
@@ -368,6 +378,20 @@ function resumeWorkersAfterRestart() {
 
   if (toResume.length) {
     console.log(`Resumed monitoring for: ${toResume.join(', ')}`);
+  }
+}
+
+/** Keep desired workers alive (survives overnight crashes / missed resumes). */
+function ensureDesiredWorkers() {
+  if (shuttingDown) return;
+  for (const person of store.listPeople()) {
+    const status = store.getStatus(person.id);
+    if (!status?.running) continue;
+    if (!store.getConfig(person.id)) continue;
+    if (isWorkerAlive(person.id)) continue;
+    if (status.pid && isPidAlive(status.pid)) continue;
+    console.log(`Watchdog: starting missing worker for ${person.id}`);
+    startWorker(person.id);
   }
 }
 
@@ -1123,6 +1147,14 @@ async function main() {
   ]);
 
   resumeWorkersAfterRestart();
+  setInterval(() => {
+    try {
+      ensureDesiredWorkers();
+    } catch (err) {
+      console.error('Watchdog error:', err);
+    }
+  }, 60_000).unref?.();
+
   await bot.launch({ dropPendingUpdates: true });
   console.log('Telegram bot is running');
 }
