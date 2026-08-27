@@ -14,7 +14,7 @@ const {
   workHoursLabel,
   facilityInfo,
 } = require('./lib/dates.js');
-const { classifyError, attemptsLabel, errorStopMessage } = require('./lib/messages.js');
+const { classifyError, isFatalError, softRetryMessage, attemptsLabel, errorStopMessage } = require('./lib/messages.js');
 
 const ONCE = process.argv.includes('--once');
 const PERSON_ID = process.env.PERSON_ID || process.env.PROFILE_ID || '';
@@ -158,14 +158,37 @@ async function collectDates(bot, config, headers) {
 }
 
 async function collectDatesWithRetry(bot, config, headers) {
-  try {
-    return await collectDates(bot, config, headers);
-  } catch (err) {
-    const code = err && err.message;
-    if (code !== 'CALENDAR_BUSY' && code !== 'CALENDAR_NOT_FOUND') throw err;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    return collectDates(bot, config, headers);
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      return await collectDates(bot, config, headers);
+    } catch (err) {
+      lastErr = err;
+      const code = err && err.message;
+      if (code !== 'CALENDAR_BUSY' && code !== 'CALENDAR_NOT_FOUND' && code !== 'LOGIN_REQUIRED') {
+        throw err;
+      }
+      if (attempt === 3) break;
+      await new Promise((resolve) => setTimeout(resolve, 3000 * attempt));
+    }
   }
+  throw lastErr;
+}
+
+async function initializeWithRetry(bot, { attempts = 4 } = {}) {
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await bot.initialize();
+    } catch (err) {
+      lastErr = err;
+      const code = String(err?.message || '');
+      if (code !== 'LOGIN_INVALID' && code !== 'LOGIN_REQUIRED') throw err;
+      if (attempt === attempts) break;
+      await new Promise((resolve) => setTimeout(resolve, 4000 * attempt));
+    }
+  }
+  throw lastErr;
 }
 
 async function refreshAttempts(bot, config, headers) {
@@ -198,7 +221,7 @@ async function verifyOnce() {
   try {
     const config = loadVisaConfig();
     const bot = new Bot(config, { dryRun: true });
-    const headers = await bot.initialize();
+    const headers = await initializeWithRetry(bot);
     const account = await syncAccount(bot, config, headers);
     const dates = await collectDatesWithRetry(bot, config, headers);
     const attempts = await refreshAttempts(bot, config, headers);
@@ -264,6 +287,8 @@ async function runLoop() {
   let checksCount = store.getStatus(config.personId).checksCount || 0;
   let firstCheck = true;
   let sleepingNotified = false;
+  let softFailCount = 0;
+  let softNotified = false;
   const windowText = `${formatHumanDate(config.minDate)} — ${formatHumanDate(config.maxDate)}`;
   const workSchedule = resolveWorkSchedule({
     ...config,
@@ -322,7 +347,7 @@ async function runLoop() {
       sleepingNotified = false;
 
       if (!sessionHeaders) {
-        sessionHeaders = await bot.initialize();
+        sessionHeaders = await initializeWithRetry(bot);
         const account = await syncAccount(bot, config, sessionHeaders);
         if (account.currentDate) currentBookedDate = account.currentDate;
         if (account.dateChanged) {
@@ -342,6 +367,12 @@ async function runLoop() {
         if (attempts.max != null) maxAttempts = attempts.max;
       }
       checksCount += 1;
+
+      if (softFailCount > 0 && softNotified) {
+        await notify('Сайт снова отвечает — продолжаю слежение.');
+      }
+      softFailCount = 0;
+      softNotified = false;
       const { inWindow, availableDate } = pickDate(dates, config, currentBookedDate);
       let lastResult = inWindow.length
         ? `в нужном промежутке: ${inWindow.slice(0, 5).join(', ')}`
@@ -413,19 +444,46 @@ async function runLoop() {
       firstCheck = false;
     } catch (err) {
       const classified = classifyError(err);
+      softFailCount += 1;
+
+      if (isFatalError(err, softFailCount)) {
+        store.setStatus(config.personId, {
+          running: false,
+          pid: null,
+          lastCheckAt: new Date().toISOString(),
+          lastResult: 'остановился из‑за ошибки',
+          lastError: classified.text,
+          remainingAttempts,
+          maxAttempts,
+          checksCount,
+          stoppedAt: new Date().toISOString(),
+        });
+        await notify(errorStopMessage(classified));
+        process.exit(1);
+      }
+
+      // Transient AIS/login/network issues — back off and keep going.
+      sessionHeaders = null;
+      const waitSec = Math.min(15 * 60, 60 * 2 ** Math.min(softFailCount - 1, 3)); // 1m, 2m, 4m, 8m, 15m
       store.setStatus(config.personId, {
-        running: false,
-        pid: null,
+        running: true,
+        pid: process.pid,
         lastCheckAt: new Date().toISOString(),
-        lastResult: 'остановился из‑за ошибки',
+        lastResult: `сайт глючит — жду ${Math.round(waitSec / 60)} мин и пробую снова`,
         lastError: classified.text,
         remainingAttempts,
         maxAttempts,
         checksCount,
-        stoppedAt: new Date().toISOString(),
       });
-      await notify(errorStopMessage(classified));
-      process.exit(1);
+
+      if (!softNotified) {
+        await notify(softRetryMessage(classified, waitSec));
+        softNotified = true;
+      }
+
+      console.error(`[worker soft-retry ${softFailCount}]`, classified.code, classified.text);
+      await new Promise((resolve) => setTimeout(resolve, waitSec * 1000));
+      continue;
     }
 
     await new Promise((resolve) => setTimeout(resolve, CHECK_INTERVAL_SEC * 1000));
