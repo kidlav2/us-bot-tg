@@ -117,8 +117,8 @@ async function notify(text) {
   }
 }
 
-async function syncAccount(bot, config, headers) {
-  const account = await bot.client.getAccountInfo(headers, config.scheduleId);
+async function syncAccount(bot, config, headers, { refresh = false } = {}) {
+  const account = await bot.client.getAccountInfo(headers, config.scheduleId, { refresh });
 
   if (account.scheduleId && !config.scheduleId) {
     config.scheduleId = account.scheduleId;
@@ -348,24 +348,27 @@ async function runLoop() {
 
       if (!sessionHeaders) {
         sessionHeaders = await initializeWithRetry(bot);
-        const account = await syncAccount(bot, config, sessionHeaders);
-        if (account.currentDate) currentBookedDate = account.currentDate;
-        if (account.dateChanged) {
-          await notify(
-            `На сайте запись стоит на ${formatHumanDate(account.currentDate)}, а не на ${formatHumanDate(account.previousDate)}. Дальше смотрю дату с сайта.`
-          );
-        }
-        if (!currentBookedDate) {
-          throw new Error('На сайте не нашёл текущую дату записи. Открой Настройку для этого человека.');
-        }
+      }
+
+      const account = await syncAccount(bot, config, sessionHeaders, { refresh: true });
+      if (account.currentDate) currentBookedDate = account.currentDate;
+      if (account.dateChanged) {
+        await notify(
+          [
+            `На сайте запись уже ${formatHumanDate(account.currentDate)}, а у меня было ${formatHumanDate(account.previousDate)}.`,
+            'Похоже, перенос сделали снаружи (расширение в браузере или вручную) — я не трогал эту дату.',
+            'Дальше смотрю актуальную дату с сайта.',
+          ].join('\n')
+        );
+      }
+      if (!currentBookedDate) {
+        throw new Error('На сайте не нашёл текущую дату записи. Открой Настройку для этого человека.');
       }
 
       const dates = await collectDatesWithRetry(bot, config, sessionHeaders);
-      if (firstCheck) {
-        const attempts = await refreshAttempts(bot, config, sessionHeaders);
-        if (attempts.remaining != null) remainingAttempts = attempts.remaining;
-        if (attempts.max != null) maxAttempts = attempts.max;
-      }
+      const attempts = await refreshAttempts(bot, config, sessionHeaders);
+      if (attempts.remaining != null) remainingAttempts = attempts.remaining;
+      if (attempts.max != null) maxAttempts = attempts.max;
       checksCount += 1;
 
       if (softFailCount > 0 && softNotified) {

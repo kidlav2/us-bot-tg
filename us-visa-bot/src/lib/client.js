@@ -114,7 +114,11 @@ export class VisaHttpClient {
     return applications;
   }
 
-  async getAccountInfo(headers, preferredScheduleId) {
+  async getAccountInfo(headers, preferredScheduleId, { refresh = false } = {}) {
+    if (refresh) {
+      this.lastLoginHtml = null;
+    }
+
     let applications = this.parseAccountHtml(this.lastLoginHtml || '');
 
     if (applications.length === 0) {
