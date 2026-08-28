@@ -232,9 +232,17 @@ export class VisaHttpClient {
     return this._jsonRequest(url, {
       ...headers,
       Referer: appointmentUrl,
-    }).then(data => data['business_times'][0] || data['available_times'][0]);
+    }).then((data) => {
+      const times = data?.['business_times'] || data?.['available_times'] || [];
+      return Array.isArray(times) ? times[0] || null : null;
+    });
   }
 
+  /**
+   * Posts the reschedule form and reads the response back: AIS answers 200 with an
+   * error page when it refuses, so the HTTP status alone means nothing here.
+   * Returns { ok, blocked, loggedOut, status } — never a bare "sent it" boolean.
+   */
   async book(headers, scheduleId, facilityId, date, time) {
     const url = `${this.baseUri}/schedule/${scheduleId}/appointment`;
 
@@ -254,7 +262,21 @@ export class VisaHttpClient {
       'appointments[asc_appointment][time]': ''
     };
 
-    return this._submitFormWithRedirect(url, bookingHeaders, bookingData);
+    const res = await this._submitFormWithRedirect(url, bookingHeaders, bookingData);
+    const html = await res.text();
+
+    const blocked = /maximum allowable number of appointment cancellations/i.test(html)
+      || /operation prohibited/i.test(html);
+    const loggedOut = /user\[email\]/.test(html) && /user\[password\]/.test(html);
+
+    // Only hard refusals are judged here. Whether the appointment actually moved is
+    // decided by re-reading the account page, not by guessing from this HTML.
+    return {
+      ok: res.ok && !blocked && !loggedOut,
+      blocked,
+      loggedOut,
+      status: res.status,
+    };
   }
 
   // Private request methods

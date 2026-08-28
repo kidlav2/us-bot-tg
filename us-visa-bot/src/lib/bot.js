@@ -13,46 +13,14 @@ export class Bot {
     return await this.client.login();
   }
 
-  async checkAvailableDate(sessionHeaders, currentBookedDate, minDate) {
-    const dates = await this.client.checkAvailableDate(
-      sessionHeaders,
-      this.config.scheduleId,
-      this.config.facilityId
-    );
-
-    if (!dates || dates.length === 0) {
-      log("no dates available");
-      return null;
-    }
-
-    // Filter dates that are better than current booked date and after minimum date
-    const goodDates = dates.filter(date => {
-      if (date >= currentBookedDate) {
-        log(`date ${date} is further than already booked (${currentBookedDate})`);
-        return false;
-      }
-
-      if (minDate && date < minDate) {
-        log(`date ${date} is before minimum date (${minDate})`);
-        return false;
-      }
-
-      return true;
-    });
-
-    if (goodDates.length === 0) {
-      log("no good dates found after filtering");
-      return null;
-    }
-
-    // Sort dates and return the earliest one
-    goodDates.sort();
-    const earliestDate = goodDates[0];
-    
-    log(`found ${goodDates.length} good dates: ${goodDates.join(', ')}, using earliest: ${earliestDate}`);
-    return earliestDate;
-  }
-
+  /**
+   * Books one specific date. Date selection lives in the worker (lib/dates.js
+   * filterWindow) — this class must never pick a date on its own, or the caller's
+   * search window stops being enforced.
+   *
+   * Returns { booked, reason, blocked, dryRun }. `booked: true` means AIS accepted
+   * the POST; the caller still has to confirm the appointment actually moved.
+   */
   async bookAppointment(sessionHeaders, date) {
     const time = await this.client.checkAvailableTime(
       sessionHeaders,
@@ -63,15 +31,15 @@ export class Bot {
 
     if (!time) {
       log(`no available time slots for date ${date}`);
-      return false;
+      return { booked: false, reason: 'no_time' };
     }
 
     if (this.dryRun) {
       log(`[DRY RUN] Would book appointment at ${date} ${time} (not actually booking)`);
-      return true;
+      return { booked: true, dryRun: true, time };
     }
 
-    await this.client.book(
+    const result = await this.client.book(
       sessionHeaders,
       this.config.scheduleId,
       this.config.facilityId,
@@ -79,8 +47,21 @@ export class Bot {
       time
     );
 
-    log(`booked time at ${date} ${time}`);
-    return true;
-  }
+    if (result.blocked) {
+      log(`reschedule refused by AIS (limit reached) for ${date} ${time}`);
+      return { booked: false, reason: 'blocked', blocked: true };
+    }
 
+    if (result.loggedOut) {
+      throw new Error('LOGIN_REQUIRED');
+    }
+
+    if (!result.ok) {
+      log(`booking POST for ${date} ${time} answered ${result.status}`);
+      return { booked: false, reason: 'rejected', status: result.status };
+    }
+
+    log(`submitted booking for ${date} ${time}`);
+    return { booked: true, time };
+  }
 }

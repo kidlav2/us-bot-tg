@@ -4,7 +4,7 @@ import { Bot } from './us-visa-bot/src/lib/bot.js';
 const require = createRequire(import.meta.url);
 const store = require('./lib/store.js');
 const {
-  todayISO,
+  isIsoDate,
   emptyToNull,
   filterWindow,
   formatHumanDate,
@@ -29,27 +29,37 @@ function requirePersonId() {
   return PERSON_ID;
 }
 
+/**
+ * Saved per-person settings win over process env. A stray MIN_DATE/MAX_DATE in the
+ * shell must never silently widen somebody's search window.
+ */
+function pickSetting(saved, key, ...envKeys) {
+  const fromSaved = emptyToNull(saved[key]);
+  if (fromSaved != null) return fromSaved;
+  for (const envKey of envKeys.length ? envKeys : [key]) {
+    const fromEnv = emptyToNull(process.env[envKey]);
+    if (fromEnv != null) return fromEnv;
+  }
+  return null;
+}
+
 function loadVisaConfig() {
   const personId = requirePersonId();
   const saved = store.getConfig(personId) || {};
-  const minDate = emptyToNull(process.env.MIN_DATE || saved.MIN_DATE) || todayISO();
-  const maxDate = emptyToNull(
-    process.env.MAX_DATE || saved.MAX_DATE || process.env.TARGET_DATE || saved.TARGET_DATE
-  );
 
   const config = {
     personId,
-    email: process.env.EMAIL || saved.EMAIL,
-    password: process.env.PASSWORD || saved.PASSWORD,
-    countryCode: (process.env.COUNTRY_CODE || saved.COUNTRY_CODE || '').toLowerCase(),
-    scheduleId: process.env.SCHEDULE_ID || saved.SCHEDULE_ID,
-    facilityId: String(process.env.FACILITY_ID || saved.FACILITY_ID || ''),
+    email: pickSetting(saved, 'EMAIL'),
+    password: pickSetting(saved, 'PASSWORD'),
+    countryCode: (pickSetting(saved, 'COUNTRY_CODE') || '').toLowerCase(),
+    scheduleId: pickSetting(saved, 'SCHEDULE_ID'),
+    facilityId: String(pickSetting(saved, 'FACILITY_ID') || ''),
     refreshDelay: CHECK_INTERVAL_SEC,
-    currentDate: emptyToNull(process.env.CURRENT_DATE || saved.CURRENT_DATE),
+    currentDate: pickSetting(saved, 'CURRENT_DATE'),
     remainingAttempts: saved.RESCHEDULE_REMAINING ?? null,
     maxAttempts: saved.RESCHEDULE_MAX ?? null,
-    minDate,
-    maxDate,
+    minDate: pickSetting(saved, 'MIN_DATE'),
+    maxDate: pickSetting(saved, 'MAX_DATE') || pickSetting(saved, 'TARGET_DATE'),
   };
 
   const missing = ['email', 'password', 'countryCode'].filter((key) => !config[key]);
@@ -57,7 +67,19 @@ function loadVisaConfig() {
     throw new Error('Нужны почта, пароль и код страны. Открой Настройку для этого человека.');
   }
 
-  if (config.maxDate && config.minDate > config.maxDate) {
+  // No silent defaults for the window: without both edges the bot would grab any
+  // slot earlier than the current appointment, which is exactly what we must not do.
+  if (!config.minDate || !config.maxDate) {
+    throw new Error('Не задан промежуток поиска (с какой и по какую дату). Открой Настройку для этого человека — без промежутка я не ищу.');
+  }
+
+  for (const [key, label] of [['minDate', 'с'], ['maxDate', 'по'], ['currentDate', 'текущая запись']]) {
+    if (config[key] && !isIsoDate(config[key])) {
+      throw new Error(`Дата «${label}» записана как «${config[key]}» — нужен формат 2026-11-15. Поправь через Настройку.`);
+    }
+  }
+
+  if (config.minDate > config.maxDate) {
     throw new Error('Дата «с» позже даты «по». Проверь промежуток поиска.');
   }
 
@@ -209,6 +231,24 @@ async function refreshAttempts(bot, config, headers) {
   }
 }
 
+// A slot that vanished may come back quickly; a booking AIS actually refused won't.
+const COOLDOWN_MS = { no_time: 5 * 60 * 1000, rejected: 30 * 60 * 1000 };
+
+/** A date that just failed is skipped for a while — no point re-posting it every cycle. */
+function markBookFailure(failures, date, reason) {
+  failures.set(date, { at: Date.now(), ms: COOLDOWN_MS[reason] ?? COOLDOWN_MS.rejected });
+}
+
+function isCoolingDown(failures, date) {
+  const entry = failures.get(date);
+  if (!entry) return false;
+  if (Date.now() - entry.at > entry.ms) {
+    failures.delete(date);
+    return false;
+  }
+  return true;
+}
+
 function pickDate(dates, config, currentBookedDate) {
   const inWindow = filterWindow(dates, {
     minDate: config.minDate,
@@ -216,6 +256,61 @@ function pickDate(dates, config, currentBookedDate) {
     currentDate: currentBookedDate,
   });
   return { inWindow, availableDate: inWindow[0] || null };
+}
+
+/**
+ * The AIS response to a booking POST is not proof. The account page is: re-read it
+ * and require it to show the date we asked for before we call anything "booked".
+ */
+async function confirmBooking(bot, config, headers, expectedDate, { attempts = 3 } = {}) {
+  let seenDate = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const account = await bot.client.getAccountInfo(headers, config.scheduleId, { refresh: true });
+      if (account.currentDate === expectedDate) {
+        persistCurrentDate(config, expectedDate);
+        return { confirmed: true };
+      }
+      if (account.currentDate) seenDate = account.currentDate;
+    } catch (err) {
+      console.error('Could not verify booking:', err.message);
+    }
+    if (attempt < attempts) {
+      await new Promise((resolve) => setTimeout(resolve, 4000 * attempt));
+    }
+  }
+
+  if (seenDate) return { rejected: true, currentDate: seenDate };
+  return { unknown: true };
+}
+
+async function finishBooked(config, bookedDate, { inWindow, remainingAttempts, maxAttempts, checksCount }) {
+  persistCurrentDate(config, bookedDate);
+  persistAttempts(config, remainingAttempts, maxAttempts);
+  store.setStatus(config.personId, {
+    running: false,
+    pid: null,
+    lastCheckAt: new Date().toISOString(),
+    lastResult: `перенёс на ${bookedDate} и остановился`,
+    lastDates: inWindow,
+    currentBookedDate: bookedDate,
+    remainingAttempts,
+    maxAttempts,
+    checksCount,
+    lastBooked: bookedDate,
+    lastError: null,
+    stoppedAt: new Date().toISOString(),
+  });
+  await notify(
+    [
+      `Нашёл дату в нужном промежутке и перенёс запись на ${formatHumanDate(bookedDate)}.`,
+      'Сайт подтвердил — эта дата теперь стоит в анкете.',
+      attemptsLabel(remainingAttempts, maxAttempts),
+      'Больше не слежу. Если нужно искать ещё раньше — запусти снова.',
+    ].filter(Boolean).join('\n')
+  );
+  process.exit(0);
 }
 
 async function stopIfNoAttempts(config, remainingAttempts, maxAttempts, checksCount) {
@@ -313,6 +408,8 @@ async function runLoop() {
   let sleepingNotified = false;
   let softFailCount = 0;
   let softNotified = false;
+  let pendingBooking = null;
+  const bookFailures = new Map();
   const windowText = `${formatHumanDate(config.minDate)} — ${formatHumanDate(config.maxDate)}`;
   const workSchedule = resolveWorkSchedule({
     ...config,
@@ -376,7 +473,25 @@ async function runLoop() {
 
       const account = await syncAccount(bot, config, sessionHeaders, { refresh: true });
       if (account.currentDate) currentBookedDate = account.currentDate;
-      if (account.dateChanged) {
+
+      if (pendingBooking) {
+        if (account.currentDate === pendingBooking) {
+          // Our own unconfirmed booking went through after all.
+          if (remainingAttempts != null) remainingAttempts = Math.max(0, remainingAttempts - 1);
+          await finishBooked(config, pendingBooking, {
+            inWindow: [],
+            remainingAttempts,
+            maxAttempts,
+            checksCount,
+          });
+        }
+        if (account.currentDate) {
+          await notify(
+            `Перенос на ${formatHumanDate(pendingBooking)} не прошёл — на сайте по-прежнему ${formatHumanDate(account.currentDate)}. Продолжаю искать.`
+          );
+          pendingBooking = null;
+        }
+      } else if (account.dateChanged) {
         await notify(
           [
             `На сайте запись уже ${formatHumanDate(account.currentDate)}, а у меня было ${formatHumanDate(account.previousDate)}.`,
@@ -401,7 +516,8 @@ async function runLoop() {
       }
       softFailCount = 0;
       softNotified = false;
-      const { inWindow, availableDate } = pickDate(dates, config, currentBookedDate);
+      const { inWindow } = pickDate(dates, config, currentBookedDate);
+      const availableDate = inWindow.find((date) => !isCoolingDown(bookFailures, date)) || null;
       let lastResult = inWindow.length
         ? `в нужном промежутке: ${inWindow.slice(0, 5).join(', ')}`
         : 'в нужном промежутке дат нет';
@@ -415,33 +531,51 @@ async function runLoop() {
             );
           }
         } else {
-          const booked = await bot.bookAppointment(sessionHeaders, availableDate);
-          if (booked) {
-            if (remainingAttempts != null) remainingAttempts = Math.max(0, remainingAttempts - 1);
-            persistCurrentDate(config, availableDate);
-            persistAttempts(config, remainingAttempts, maxAttempts);
-            store.setStatus(config.personId, {
-              running: false,
-              pid: null,
-              lastCheckAt: new Date().toISOString(),
-              lastResult: `перенёс на ${availableDate} и остановился`,
-              lastDates: inWindow,
-              currentBookedDate: availableDate,
-              remainingAttempts,
-              maxAttempts,
-              checksCount,
-              lastBooked: availableDate,
-              lastError: null,
-              stoppedAt: new Date().toISOString(),
-            });
-            await notify(
-              [
-                `Нашёл дату в нужном промежутке и перенёс запись на ${formatHumanDate(availableDate)}.`,
-                attemptsLabel(remainingAttempts, maxAttempts),
-                'Больше не слежу. Если нужно искать ещё раньше — запусти снова.',
-              ].filter(Boolean).join('\n')
-            );
-            process.exit(0);
+          const result = await bot.bookAppointment(sessionHeaders, availableDate);
+
+          if (result.blocked) {
+            remainingAttempts = 0;
+            persistAttempts(config, 0, maxAttempts);
+            await stopIfNoAttempts(config, 0, maxAttempts, checksCount);
+          } else if (result.booked) {
+            const check = await confirmBooking(bot, config, sessionHeaders, availableDate);
+
+            if (check.confirmed) {
+              if (remainingAttempts != null) remainingAttempts = Math.max(0, remainingAttempts - 1);
+              await finishBooked(config, availableDate, {
+                inWindow,
+                remainingAttempts,
+                maxAttempts,
+                checksCount,
+              });
+            } else if (check.rejected) {
+              markBookFailure(bookFailures, availableDate, 'rejected');
+              currentBookedDate = check.currentDate;
+              lastResult = `сайт не принял перенос на ${availableDate}, запись осталась ${check.currentDate}`;
+              await notify(
+                [
+                  `Пробовал перенести на ${formatHumanDate(availableDate)}, но сайт не принял — запись осталась ${formatHumanDate(check.currentDate)}.`,
+                  'Скорее всего слот забрали за секунду до меня. Продолжаю следить.',
+                ].join('\n')
+              );
+            } else {
+              // Verification itself failed — do not claim success, do not burn the
+              // attempt counter. Next cycle re-reads the site and settles it.
+              pendingBooking = availableDate;
+              lastResult = `отправил перенос на ${availableDate}, жду подтверждения сайта`;
+              await notify(
+                [
+                  `Отправил перенос на ${formatHumanDate(availableDate)}, но сайт пока не подтвердил.`,
+                  'Не считаю это успехом — проверю ещё раз на следующем круге.',
+                ].join('\n')
+              );
+            }
+          } else if (result.reason === 'no_time') {
+            markBookFailure(bookFailures, availableDate, 'no_time');
+            lastResult = `на ${availableDate} не осталось свободного времени — слежу дальше`;
+          } else {
+            markBookFailure(bookFailures, availableDate, 'rejected');
+            lastResult = `сайт отклонил перенос на ${availableDate} — слежу дальше`;
           }
         }
       } else if (firstCheck) {
