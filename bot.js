@@ -14,6 +14,8 @@ const {
   waitingAccessMessage,
   statusMessage,
   checkResultMessage,
+  rescheduleBlockedMessage,
+  attemptsLabel,
 } = require('./lib/messages');
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
@@ -843,6 +845,15 @@ async function startMonitoring(ctx) {
   }
   if (isWorkerAlive(person.id)) {
     await ctx.reply('Для этого человека слежение уже запущено.', personKeyboard());
+    return;
+  }
+
+  const config = store.getConfig(person.id);
+  const status = store.getStatus(person.id);
+  const remaining = status.remainingAttempts ?? config.RESCHEDULE_REMAINING;
+  const max = status.maxAttempts ?? config.RESCHEDULE_MAX;
+  if (remaining != null && Number(remaining) <= 0) {
+    await ctx.reply(rescheduleBlockedMessage(0, max), personKeyboard());
     return;
   }
 

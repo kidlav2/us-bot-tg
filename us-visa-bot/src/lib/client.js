@@ -152,8 +152,20 @@ export class VisaHttpClient {
   }
 
   parseRescheduleLimit(html) {
-    const remainingMatch = String(html).match(/You have (\d+) remaining attempt/i);
-    const maxMatch = String(html).match(/maximum number of (\d+)\s+cancellations?\/reschedules?/i);
+    const text = String(html);
+    if (
+      /maximum allowable number of appointment cancellations/i.test(text) ||
+      /operation prohibited/i.test(text)
+    ) {
+      const maxMatch = text.match(/maximum number of (\d+)\s+cancellations?\/reschedules?/i);
+      return {
+        remaining: 0,
+        max: maxMatch ? Number(maxMatch[1]) : 3,
+      };
+    }
+
+    const remainingMatch = text.match(/You have (\d+) remaining attempt/i);
+    const maxMatch = text.match(/maximum number of (\d+)\s+cancellations?\/reschedules?/i);
     return {
       remaining: remainingMatch ? Number(remainingMatch[1]) : null,
       max: maxMatch ? Number(maxMatch[1]) : null,

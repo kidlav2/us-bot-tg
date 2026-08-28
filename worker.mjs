@@ -14,7 +14,7 @@ const {
   workHoursLabel,
   facilityInfo,
 } = require('./lib/dates.js');
-const { classifyError, isFatalError, softRetryMessage, attemptsLabel, errorStopMessage } = require('./lib/messages.js');
+const { classifyError, isFatalError, softRetryMessage, attemptsLabel, errorStopMessage, rescheduleBlockedMessage } = require('./lib/messages.js');
 
 const ONCE = process.argv.includes('--once');
 const PERSON_ID = process.env.PERSON_ID || process.env.PROFILE_ID || '';
@@ -197,6 +197,10 @@ async function refreshAttempts(bot, config, headers) {
     persistAttempts(config, limit.remaining, limit.max);
     return limit;
   } catch (err) {
+    const classified = classifyError(err);
+    if (classified.code === 'no_attempts') {
+      return { remaining: 0, max: config.maxAttempts ?? 3 };
+    }
     console.error('Could not refresh reschedule attempts:', err.message);
     return {
       remaining: config.remainingAttempts ?? null,
@@ -212,6 +216,26 @@ function pickDate(dates, config, currentBookedDate) {
     currentDate: currentBookedDate,
   });
   return { inWindow, availableDate: inWindow[0] || null };
+}
+
+async function stopIfNoAttempts(config, remainingAttempts, maxAttempts, checksCount) {
+  if (remainingAttempts == null) return false;
+  if (Number(remainingAttempts) > 0) return false;
+
+  store.setStatus(config.personId, {
+    running: false,
+    pid: null,
+    lastCheckAt: new Date().toISOString(),
+    lastResult: 'остановился — попыток переноса не осталось',
+    remainingAttempts: 0,
+    maxAttempts,
+    checksCount,
+    lastError: null,
+    stoppedAt: new Date().toISOString(),
+  });
+  await notify(rescheduleBlockedMessage(0, maxAttempts));
+  process.exit(0);
+  return true;
 }
 
 async function verifyOnce() {
@@ -369,6 +393,7 @@ async function runLoop() {
       const attempts = await refreshAttempts(bot, config, sessionHeaders);
       if (attempts.remaining != null) remainingAttempts = attempts.remaining;
       if (attempts.max != null) maxAttempts = attempts.max;
+      await stopIfNoAttempts(config, remainingAttempts, maxAttempts, checksCount);
       checksCount += 1;
 
       if (softFailCount > 0 && softNotified) {
