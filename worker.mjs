@@ -484,8 +484,7 @@ async function runLoop() {
             maxAttempts,
             checksCount,
           });
-        }
-        if (account.currentDate) {
+        } else if (account.currentDate && account.currentDate !== pendingBooking) {
           await notify(
             `Перенос на ${formatHumanDate(pendingBooking)} не прошёл — на сайте по-прежнему ${formatHumanDate(account.currentDate)}. Продолжаю искать.`
           );
